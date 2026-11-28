@@ -1,7 +1,30 @@
 """Два режима поиска по графу. Требования FR-4, FR-5 и FR-10."""
 
+import json
+
+from assistant.infra.grounding import code_type, find_codes, find_names
 from assistant.infra.llm import LLMClient
-from assistant.infra.schemas import Answer, KnowledgeBase
+from assistant.infra.schemas import MAP_SCHEMA, Answer, KnowledgeBase
+
+SYSTEM = (
+    "Ты ассистент сервисной службы компании «ПолярТех». Отвечай на вопрос только по фактам ниже. "
+    "Коды моделей, деталей и ошибок пиши точно как в фактах. Если деталь заменена, называй последнюю "
+    "деталь цепочки замен. Если ответа в фактах нет, напиши: «в базе знаний не найдено»."
+)
+
+MAP_SYSTEM = (
+    "Ты ассистент сервисной службы\n"
+    "По сводке сообщества графа знаний ответь на вопрос, если она полезна.\n"
+    "Верни JSON в таком виде:\n"
+    '{"answer": "краткий ответ по сводке", "score": 7}\n'
+    "answer - краткий ответ по сводке, score - целое число от 0 до 10, насколько сводка полезна для ответа.\n"
+    "Если сводка не помогает ответить на вопрос, поставь score 0."
+)
+
+REDUCE_SYSTEM = (
+    "Ты ассистент сервисной службы компании «ПолярТех». Объедини частичные ответы в один ответ на вопрос. "
+    "Не добавляй ничего, чего нет в частичных ответах. Если ответа нет, напиши: «в базе знаний не найдено»."
+)
 
 
 def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
@@ -15,7 +38,113 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     `Answer(..., refused=True)` без вызова модели.
     """
     # TODO: опорные сущности, отбор фактов, запрос к модели, источники
-    raise NotImplementedError("Реализуйте local_search")
+
+    codes, names = find_codes(question), find_names(question, kb.vocabulary)
+    graph = kb.graph
+
+    nodes = []
+    for code in codes:
+        node = code_type(code) + ":" + code
+        if node not in graph:
+            return Answer("в базе знаний не найдено", refused=True)
+        if node not in nodes:
+            nodes.append(node)
+
+    for kind, name in names:
+        node = kind + ":" + name
+        if node in graph and node not in nodes:
+            nodes.append(node)
+
+    if not nodes:
+        return Answer("в базе знаний не найдено", refused=True)
+
+    near = graph.to_undirected()
+    pairs = []
+    if len(nodes) == 1:
+        first = nodes[0]
+        around = list(near[first])
+        for node in around:
+            pairs.append((first, node))
+        for node in around:
+            for other in list(near[node]):
+                if other != first:
+                    pairs.append((node, other))
+    else:
+        for first in nodes:
+            for last in nodes:
+                if first == last:
+                    continue
+                if last in near[first]:
+                    pairs.append((first, last))
+                for middle in list(near[first]):
+                    if middle == last:
+                        continue
+                    if last in near[middle]:
+                        pairs.append((first, middle))
+                        pairs.append((middle, last))
+                    for extra in list(near[middle]):
+                        if extra != first and extra != last and extra != middle and last in near[extra]:
+                            pairs.append((first, middle))
+                            pairs.append((middle, extra))
+                            pairs.append((extra, last))
+
+    edges = []
+    for left, right in pairs:
+        edge = (left, right) if graph.has_edge(left, right) else (right, left)
+        if edge not in edges:
+            edges.append(edge)
+
+    parts = []
+    for left, right in edges:
+        for node in (left, right):
+            if graph.nodes[node]["type"] == "Part" and node not in parts:
+                parts.append(node)
+
+    done = []
+    while parts:
+        node = parts.pop(0)
+        if node in done:
+            continue
+        done.append(node)
+        for other in list(graph[node]):
+            if graph.edges[node, other]["type"] == "REPLACED_BY":
+                edge = (node, other)
+                if edge not in edges:
+                    edges.append(edge)
+                if other not in done:
+                    parts.append(other)
+
+    facts = []
+    sources = []
+    for left, right in edges:
+        fact = graph.nodes[left]["name"] + " -" + graph.edges[left, right]["type"] + "-> " + graph.nodes[right]["name"]
+        if fact not in facts:
+            facts.append(fact)
+        chunks = list(graph.edges[left, right].get("sources", []))
+        chunks = chunks + list(graph.nodes[left].get("sources", [])) + list(graph.nodes[right].get("sources", []))
+        for chunk in chunks:
+            doc = chunk.split("#")[0]
+            if doc not in sources:
+                sources.append(doc)
+
+    if not facts:
+        return Answer("в базе знаний не найдено", refused=True)
+
+    text = ""
+    num = 0
+    for fact in facts:
+        num = num + 1
+        line = str(num) + ". " + fact + "\n"
+        if len(text) + len(line) > 8000:
+            break
+        text = text + line
+
+    messages = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": text + "\nВопрос: " + question},
+    ]
+    reply = llm.chat(messages)
+    return Answer(reply.content, sources=sources, facts=facts, refused=False)
 
 
 def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
@@ -26,4 +155,43 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     Если таких ответов нет, возвращается `Answer(..., refused=True)`.
     """
     # TODO: частичные ответы по сводкам, объединение
-    raise NotImplementedError("Реализуйте global_search")
+
+    parts = []
+    for community in kb.communities:
+        messages = [
+            {"role": "system", "content": MAP_SYSTEM},
+            {"role": "user", "content": "Сводка сообщества:\n" + community.summary + "\n\nВопрос: " + question},
+        ]
+        reply = llm.chat(messages, json_schema=MAP_SCHEMA)
+        try:
+            data = json.loads(reply.content)
+            score = int(data["score"])
+            text = str(data["answer"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if score > 0:
+            parts.append(text)
+
+    if not parts:
+        return Answer("в базе знаний не найдено", refused=True)
+
+    sources = []
+    for community in kb.communities:
+        for node in community.nodes:
+            for chunk in list(kb.graph.nodes[node].get("sources", [])):
+                doc = chunk.split("#")[0]
+                if doc not in sources:
+                    sources.append(doc)
+
+    text = ""
+    num = 0
+    for part in parts:
+        num = num + 1
+        text = text + str(num) + ". " + part + "\n"
+
+    messages = [
+        {"role": "system", "content": REDUCE_SYSTEM},
+        {"role": "user", "content": text + "\nВопрос: " + question},
+    ]
+    reply = llm.chat(messages)
+    return Answer(reply.content, sources=sources, refused=False)

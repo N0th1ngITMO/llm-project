@@ -15,6 +15,7 @@ SYSTEM = (
     "Сначала ищи в базе знаний через search_knowledge, обзорные вопросы задавай через summarize_topic.\n"
     "Остатки и цены бери только из ERP через check_stock и get_price.\n"
     "Коды моделей, деталей и ошибок пиши точно как в результатах инструментов, ничего не выдумывай.\n"
+    "Если у детали есть цепочка замен, бери последнюю деталь цепочки.\n"
     "Заказ create_service_order оформляй, только если пользователь назвал склад и количество.\n"
     "Если данных нет, ответь: «в базе знаний не найдено»."
 )
@@ -72,14 +73,12 @@ def said(question: str, qty: str) -> bool:
     return words.get(qty, "") in plain(question)
 
 
-def known_codes(question: str, messages: list[dict], steps: list[ToolStep]) -> set:
+def known_codes(question: str, steps: list[ToolStep]) -> set:
     seen = set()
     add_codes(seen, question)
     for step in steps:
-        if step.result is not None:
+        if step.result is not None and step.error is None:
             add_codes(seen, result_text(step.result))
-    for message in messages:
-        add_codes(seen, str(message.get("content", "")))
     return seen
 
 
@@ -154,7 +153,7 @@ def do_step(
             return step, {"tool": call.name, "args": dict(call.arguments)}
     if "part_id" in call.arguments or "model" in call.arguments:
         code = call.arguments.get("part_id") or call.arguments.get("model")
-        if plain(str(code)) not in known_codes(question, messages, steps):
+        if plain(str(code)) not in known_codes(question, steps):
             step.error = "номер детали " + str(code) + " не встречается в вопросе, сначала вызови search_knowledge"
             messages.append(tool_message(call, {"error": step.error}))
             return step, None
@@ -256,4 +255,7 @@ def run_agent(
             return AgentResult(REFUSAL, steps=steps, sources=sources, refused=True)
 
     refused = NOT_FOUND in answer.lower() or any(step.result and step.result.get("refused") for step in steps)
+    for step in steps:
+        if step.error and "нет в ERP" in step.error:
+            refused = True
     return AgentResult(answer, steps=steps, sources=sources, refused=refused)

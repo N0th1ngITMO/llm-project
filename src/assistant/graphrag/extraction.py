@@ -39,6 +39,18 @@ Model -> FAILED -> Component: в отчёте зафиксирован отка�
 {"entities": [{"type": "Part", "name": "P-0001"}, {"type": "Part", "name": "P-0002"}],
  "relations": [{"subject_type": "Part", "subject": "P-0001", "type": "REPLACED_BY",
                 "object_type": "Part", "object": "P-0002"}]}
+
+Пример: «В модели AR-210 установлена деталь P-1042, это пусковое реле».
+{"entities": [{"type": "Model", "name": "AR-210"}, {"type": "Part", "name": "P-1042"},
+              {"type": "Component", "name": "пусковое реле"}],
+ "relations": [{"subject_type": "Model", "subject": "AR-210", "type": "HAS_PART",
+                "object_type": "Part", "object": "P-1042"},
+               {"subject_type": "Part", "subject": "P-1042", "type": "IS_A",
+                "object_type": "Component", "object": "пусковое реле"}]}
+
+Если модель указана вместе с деталью, второй конец HAS_PART — Part с кодом вида P-1042.
+FAILED всегда кончается узлом Component, а не деталью и не кодом.
+Отчёт инженера даёт FAILED, руководство модели — HAS_PART и IS_A.
 """.strip()
 MAX_RESPONSE_TOKENS = 2500
 
@@ -132,8 +144,13 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
 
         relation = Relation(subject, raw_relation.type, target)
         if not relation.matches_schema():
-            result.dropped += 1
-            continue
+            swapped = Relation(target, raw_relation.type, subject)
+            if swapped.matches_schema():
+                relation = swapped
+                subject, target = target, subject
+            else:
+                result.dropped += 1
+                continue
 
         entities[subject.node_id] = subject
         entities[target.node_id] = target

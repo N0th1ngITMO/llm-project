@@ -14,17 +14,22 @@ SYSTEM = (
 
 MAP_SYSTEM = (
     "Ты ассистент сервисной службы\n"
-    "По сводке сообщества графа знаний ответь на вопрос, если она полезна.\n"
+    "По сводке и фактам сообщества графа знаний ответь на вопрос, если они полезны.\n"
     "Верни JSON в таком виде:\n"
     '{"answer": "краткий ответ по сводке", "score": 7}\n'
     "answer - краткий ответ по сводке, score - целое число от 0 до 10, насколько сводка полезна для ответа.\n"
+    "Если в сводке или фактах есть ответ, верни его и поставь score выше 0.\n"
     "Если сводка не помогает ответить на вопрос, поставь score 0."
 )
 
 REDUCE_SYSTEM = (
     "Ты ассистент сервисной службы компании «ПолярТех». Объедини частичные ответы в один ответ на вопрос. "
-    "Не добавляй ничего, чего нет в частичных ответах. Если ответа нет, напиши: «в базе знаний не найдено»."
+    "Не добавляй ничего, чего нет в частичных ответах. Не оформляй заказы и не называй цены, остатки "
+    "и количество штук. Не пиши «в базе знаний не найдено», "
+    "если в частичных ответах есть данные по вопросу. Если ответа нет, напиши: «в базе знаний не найдено»."
 )
+
+NOT_FOUND = "в базе знаний не найдено"
 
 
 def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
@@ -111,6 +116,10 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
                 edge = (node, other)
                 if edge not in edges:
                     edges.append(edge)
+                for extra in list(graph[other]):
+                    next_edge = (other, extra)
+                    if next_edge not in edges:
+                        edges.append(next_edge)
                 if other not in done:
                     parts.append(other)
 
@@ -150,17 +159,37 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
 def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     """Отвечает на обзорный вопрос по сводкам сообществ в два шага.
 
-    Шаг map: для каждой сводки модель даёт частичный ответ и оценку полезности от 0 до 10.
-    Шаг reduce: частичные ответы с оценкой выше 0 объединяются в итоговый ответ.
+    Шаг map: для каждой сводки и фактов её сообщества модель даёт частичный ответ и оценку
+    полезности от 0 до 10. Шаг reduce: частичные ответы с оценкой выше 0 объединяются
+    в итоговый ответ, начиная с самых полезных.
     Если таких ответов нет, возвращается `Answer(..., refused=True)`.
     """
     # TODO: частичные ответы по сводкам, объединение
 
+    for code in find_codes(question):
+        if code_type(code) + ":" + code not in kb.graph:
+            return Answer("в базе знаний не найдено", refused=True)
+
     parts = []
+    sources = []
     for community in kb.communities:
+        facts = ""
+        for left, right, edge in kb.graph.out_edges(community.nodes, data=True):
+            fact = kb.graph.nodes[left]["name"] + " -" + edge["type"] + "-> " + kb.graph.nodes[right]["name"] + "\n"
+            if len(facts) + len(fact) > 3000:
+                break
+            facts = facts + fact
         messages = [
             {"role": "system", "content": MAP_SYSTEM},
-            {"role": "user", "content": "Сводка сообщества:\n" + community.summary + "\n\nВопрос: " + question},
+            {
+                "role": "user",
+                "content": "Сводка сообщества:\n"
+                + community.summary
+                + "\n\nФакты сообщества:\n"
+                + facts
+                + "\nВопрос: "
+                + question,
+            },
         ]
         reply = llm.chat(messages, json_schema=MAP_SCHEMA)
         try:
@@ -170,22 +199,29 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
         except (ValueError, KeyError, TypeError):
             continue
         if score > 0:
-            parts.append(text)
+            parts.append((score, text))
+            for node in community.nodes:
+                for chunk in list(kb.graph.nodes[node].get("sources", [])):
+                    doc = chunk.split("#")[0]
+                    if doc not in sources:
+                        sources.append(doc)
 
     if not parts:
         return Answer("в базе знаний не найдено", refused=True)
 
-    sources = []
-    for community in kb.communities:
-        for node in community.nodes:
-            for chunk in list(kb.graph.nodes[node].get("sources", [])):
-                doc = chunk.split("#")[0]
-                if doc not in sources:
-                    sources.append(doc)
+    ordered = []
+    while parts:
+        best = 0
+        for index in range(1, len(parts)):
+            if parts[index][0] > parts[best][0]:
+                best = index
+        ordered.append(parts.pop(best)[1])
 
     text = ""
     num = 0
-    for part in parts:
+    for part in ordered:
+        if part in text:
+            continue
         num = num + 1
         text = text + str(num) + ". " + part + "\n"
 
@@ -194,4 +230,6 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
         {"role": "user", "content": text + "\nВопрос: " + question},
     ]
     reply = llm.chat(messages)
-    return Answer(reply.content, sources=sources, refused=False)
+    if NOT_FOUND in reply.content.lower() and ordered:
+        return Answer(ordered[0], sources=sources)
+    return Answer(reply.content, sources=sources, refused=NOT_FOUND in reply.content.lower())

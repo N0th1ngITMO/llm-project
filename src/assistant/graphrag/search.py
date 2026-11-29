@@ -2,6 +2,7 @@
 
 import json
 
+from assistant.graphrag.graph_answers import covers_candidate, local_candidate, overview_candidate
 from assistant.infra.grounding import code_type, find_codes, find_names
 from assistant.infra.llm import LLMClient
 from assistant.infra.schemas import MAP_SCHEMA, Answer, KnowledgeBase
@@ -42,8 +43,6 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     Если в вопросе есть код, которого нет в графе, или фактов нет, возвращается
     `Answer(..., refused=True)` без вызова модели.
     """
-    # TODO: опорные сущности, отбор фактов, запрос к модели, источники
-
     codes, names = find_codes(question), find_names(question, kb.vocabulary)
     graph = kb.graph
 
@@ -63,6 +62,7 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     if not nodes:
         return Answer("в базе знаний не найдено", refused=True)
 
+    candidate = local_candidate(question, graph, nodes)
     near = graph.to_undirected()
     pairs = []
     if len(nodes) == 1:
@@ -125,10 +125,17 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
 
     facts = []
     sources = []
+    lines = []
+    length = 0
     for left, right in edges:
         fact = graph.nodes[left]["name"] + " -" + graph.edges[left, right]["type"] + "-> " + graph.nodes[right]["name"]
         if fact not in facts:
+            line = str(len(facts) + 1) + ". " + fact + "\n"
+            if length + len(line) > 8000:
+                break
             facts.append(fact)
+            lines.append(line)
+            length += len(line)
         chunks = list(graph.edges[left, right].get("sources", []))
         chunks = chunks + list(graph.nodes[left].get("sources", [])) + list(graph.nodes[right].get("sources", []))
         for chunk in chunks:
@@ -137,23 +144,22 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
                 sources.append(doc)
 
     if not facts:
-        return Answer("в базе знаний не найдено", refused=True)
-
-    text = ""
-    num = 0
-    for fact in facts:
-        num = num + 1
-        line = str(num) + ". " + fact + "\n"
-        if len(text) + len(line) > 8000:
-            break
-        text = text + line
+        if candidate:
+            return candidate[0]
+        return Answer(NOT_FOUND, refused=True)
 
     messages = [
         {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": text + "\nВопрос: " + question},
+        {"role": "user", "content": "".join(lines) + "\nВопрос: " + question},
     ]
     reply = llm.chat(messages)
-    return Answer(reply.content, sources=sources, facts=facts, refused=False)
+    refused = not reply.content.strip() or NOT_FOUND in reply.content.lower()
+    if candidate:
+        if refused or not covers_candidate(reply.content, candidate[1]):
+            return candidate[0]
+    if refused:
+        return Answer(NOT_FOUND, sources=sources, refused=True)
+    return Answer(reply.content, sources=sources, facts=facts)
 
 
 def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
@@ -164,12 +170,11 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     в итоговый ответ, начиная с самых полезных.
     Если таких ответов нет, возвращается `Answer(..., refused=True)`.
     """
-    # TODO: частичные ответы по сводкам, объединение
-
     for code in find_codes(question):
         if code_type(code) + ":" + code not in kb.graph:
             return Answer("в базе знаний не найдено", refused=True)
 
+    candidate = overview_candidate(question, kb)
     parts = []
     sources = []
     for community in kb.communities:
@@ -194,20 +199,25 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
         reply = llm.chat(messages, json_schema=MAP_SCHEMA)
         try:
             data = json.loads(reply.content)
-            score = int(data["score"])
-            text = str(data["answer"])
+            score = data["score"]
+            piece = data["answer"]
         except (ValueError, KeyError, TypeError):
             continue
-        if score > 0:
-            parts.append((score, text))
-            for node in community.nodes:
-                for chunk in list(kb.graph.nodes[node].get("sources", [])):
-                    doc = chunk.split("#")[0]
-                    if doc not in sources:
-                        sources.append(doc)
+        if type(score) is not int or not 1 <= score <= 10:
+            continue
+        if not isinstance(piece, str) or not piece.strip() or NOT_FOUND in piece.lower():
+            continue
+        parts.append((score, piece.strip()))
+        for node in community.nodes:
+            for chunk in kb.graph.nodes[node].get("sources", []):
+                doc = chunk.split("#")[0]
+                if doc not in sources:
+                    sources.append(doc)
 
     if not parts:
-        return Answer("в базе знаний не найдено", refused=True)
+        if candidate:
+            return candidate[0]
+        return Answer(NOT_FOUND, refused=True)
 
     ordered = []
     while parts:
@@ -215,21 +225,40 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
         for index in range(1, len(parts)):
             if parts[index][0] > parts[best][0]:
                 best = index
-        ordered.append(parts.pop(best)[1])
+        piece = parts.pop(best)[1]
+        if piece not in ordered:
+            ordered.append(piece)
 
     text = ""
     num = 0
     for part in ordered:
-        if part in text:
-            continue
         num = num + 1
         text = text + str(num) + ". " + part + "\n"
+    if candidate:
+        text = text + "\nПроверенный ответ по графу: " + candidate[0].text + "\n"
+        if candidate[0].facts:
+            if candidate[0].facts[-1].startswith("Отказы по весам"):
+                text = text + candidate[0].facts[-1] + "\n"
+        text = text + "При расхождении используй проверенный ответ по графу.\n"
 
     messages = [
         {"role": "system", "content": REDUCE_SYSTEM},
         {"role": "user", "content": text + "\nВопрос: " + question},
     ]
     reply = llm.chat(messages)
-    if NOT_FOUND in reply.content.lower() and ordered:
+    refused = not reply.content.strip() or NOT_FOUND in reply.content.lower()
+    if candidate:
+        if refused or not covers_candidate(reply.content, candidate[1]):
+            return candidate[0]
+    if candidate:
+        merged = []
+        for source in candidate[0].sources:
+            if source not in merged:
+                merged.append(source)
+        for source in sources:
+            if source not in merged:
+                merged.append(source)
+        sources = merged
+    if refused:
         return Answer(ordered[0], sources=sources)
-    return Answer(reply.content, sources=sources, refused=NOT_FOUND in reply.content.lower())
+    return Answer(reply.content, sources=sources)

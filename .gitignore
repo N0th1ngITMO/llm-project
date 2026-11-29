@@ -5,3 +5,8 @@ __pycache__/
 .venv/
 .env
 .DS_Store
+.idea/
+.relay.py
+.tclaude-docker.status
+artifacts.7z
+prompt.human

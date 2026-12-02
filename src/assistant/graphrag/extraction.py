@@ -1,9 +1,11 @@
 """Извлечение сущностей и связей из чанка. Требование FR-1."""
 
+import re
+
 from pydantic import BaseModel
 
 from assistant.infra.config import vocabulary
-from assistant.infra.grounding import CODE_TYPES, canonical_name, find_codes
+from assistant.infra.grounding import CODE_TYPES, canonical_name, code_type, find_codes, normalize_code
 from assistant.infra.llm import LLMClient
 from assistant.infra.schemas import (
     ENTITY_TYPES,
@@ -39,6 +41,18 @@ Model -> FAILED -> Component: в отчёте зафиксирован отка�
 {"entities": [{"type": "Part", "name": "P-0001"}, {"type": "Part", "name": "P-0002"}],
  "relations": [{"subject_type": "Part", "subject": "P-0001", "type": "REPLACED_BY",
                 "object_type": "Part", "object": "P-0002"}]}
+
+Пример: «В модели AR-210 установлена деталь P-1042, это пусковое реле».
+{"entities": [{"type": "Model", "name": "AR-210"}, {"type": "Part", "name": "P-1042"},
+              {"type": "Component", "name": "пусковое реле"}],
+ "relations": [{"subject_type": "Model", "subject": "AR-210", "type": "HAS_PART",
+                "object_type": "Part", "object": "P-1042"},
+               {"subject_type": "Part", "subject": "P-1042", "type": "IS_A",
+                "object_type": "Component", "object": "пусковое реле"}]}
+
+Если модель указана вместе с деталью, второй конец HAS_PART — Part с кодом вида P-1042.
+FAILED всегда кончается узлом Component, а не деталью и не кодом.
+Отчёт инженера даёт FAILED, руководство модели — HAS_PART и IS_A.
 """.strip()
 MAX_RESPONSE_TOKENS = 2500
 
@@ -74,15 +88,49 @@ def _parse_response(content: str) -> _RawExtraction:
     return data
 
 
-def _check_entity(
-    entity_type: str, name: str, names: dict[str, list[str]], codes_in_chunk: set[str]
-) -> Entity | None:
+def _check_entity(entity_type: str, name: str, names: dict[str, list[str]], codes_in_chunk: set[str]) -> Entity | None:
     canonical = canonical_name(entity_type, name, names)
     if canonical is None:
         return None
     if entity_type in CODE_TYPES and canonical not in codes_in_chunk:
         return None
     return Entity(entity_type, canonical)
+
+
+def _manual_relations(chunk: Chunk, names: dict[str, list[str]]) -> list[Relation]:
+    if not chunk.doc_id.startswith("manual_"):
+        return []
+    lines = chunk.text.strip().splitlines()
+    if not lines:
+        return []
+    codes = find_codes(lines[0])
+    models = []
+    for code in codes:
+        if code_type(code) == "Model":
+            models.append(code)
+    if len(models) != 1:
+        return []
+
+    model = Entity("Model", models[0])
+    in_parts = False
+    relations = []
+    for line in lines[1:]:
+        if line.startswith("## "):
+            in_parts = line[3:].strip().lower() == "состав узлов"
+        if not in_parts:
+            continue
+        row = re.match(r"^\s*[-*]\s+(.+?)\s+[-–—]\s+деталь\s+([^,]+)", line, re.IGNORECASE)
+        if not row:
+            continue
+        part_code = normalize_code(row[2])
+        if not part_code or code_type(part_code) != "Part":
+            continue
+        part = Entity("Part", part_code)
+        relations.append(Relation(model, "HAS_PART", part))
+        component = canonical_name("Component", row[1], names)
+        if component:
+            relations.append(Relation(part, "IS_A", Entity("Component", component)))
+    return relations
 
 
 def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
@@ -132,12 +180,23 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
 
         relation = Relation(subject, raw_relation.type, target)
         if not relation.matches_schema():
-            result.dropped += 1
-            continue
+            swapped = Relation(target, raw_relation.type, subject)
+            if swapped.matches_schema():
+                relation = swapped
+                subject, target = target, subject
+            else:
+                result.dropped += 1
+                continue
 
         entities[subject.node_id] = subject
         entities[target.node_id] = target
         result.relations.append(relation)
+
+    for relation in _manual_relations(chunk, names):
+        entities[relation.subject.node_id] = relation.subject
+        entities[relation.object.node_id] = relation.object
+        if relation not in result.relations:
+            result.relations.append(relation)
 
     result.entities = list(entities.values())
     return result
